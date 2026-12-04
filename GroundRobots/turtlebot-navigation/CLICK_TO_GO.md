@@ -31,6 +31,14 @@ don't need a colcon build.
 
 ## Run it
 
+### One-time setup (done 2026-12-03)
+
+- **Pi:** `sudo apt install ros-jazzy-foxglove-bridge`. The Kobuki driver in `~/kobuki_ws` is
+  already built, so nothing else is needed.
+- **Mac:** install the Foxglove desktop app from foxglove.dev/download (it needs a free account),
+  then turn Foxglove on under **System Settings → Privacy & Security → Local Network**.
+- `ROS_DOMAIN_ID` on the Pi is unset, which means the default of 0.
+
 ### On the Pi (3 SSH terminals)
 
 Get the code (once):
@@ -61,17 +69,25 @@ You should see `click_to_go ready.` Leave it running. Press Ctrl-C to stop it, w
 
 ### On the Mac
 
+**Use an SSH tunnel. Don't connect to the Pi's IP directly.** On the phone hotspot, the Mac can't
+reach the Pi's IP (`ping 172.20.10.2` times out), even though the bridge listens on
+`0.0.0.0:8765` and `ufw` is inactive. The hotspot blocks device-to-device traffic, but SSH
+still gets through. So tunnel the bridge port over SSH:
+
 ```bash
-ssh -L 8765:localhost:8765 uas@<pi-ip>
+ssh -L 8765:localhost:8765 uas@<address you normally ssh to>
 ```
-Then in Foxglove: **Open connection → Foxglove WebSocket → `ws://localhost:8765`**.
+Replace the angle-bracket part with your real address, for example `uas@bolzpi2.local`.
+Leave that terminal open. Then in Foxglove: **Open connection → Foxglove WebSocket → `ws://localhost:8765`**.
 
 ### Foxglove 3D panel setup (once)
 
-1. Open the 3D panel's settings (the gear icon, or click the panel and use the left sidebar).
+1. Open the 3D panel's settings: click the gear in the **3D** panel's own header, or click the grid.
+   Make sure it isn't the gear of another panel, like Image. The sidebar title should say 3D.
 2. **Frame → Display frame:** `odom`. **Follow mode:** Off.
 3. **Topics:** turn on (the eye icon) `/planned_path`, `/planned_goal`, `/robot_trail`, and `/tf`
-   so you can see the robot.
+   so you can see the robot. New topics start **hidden** (crossed-out eye), so you won't see
+   anything until you turn them on.
    - Optionally, click `/planned_path` and set its color to something bright and its line width to about 0.03.
      Give `/robot_trail` a different color.
 4. **Publish** section: **Type = Pose**, **Topic = `/move_base_simple/goal`** (the default).
@@ -82,8 +98,9 @@ To save the layout so you don't have to redo this: **Layout menu → Save / Expo
 
 ### Send a goal
 
-1. In the 3D panel toolbar (top right), click the **Publish** button (the arrow icon). If it shows
-   "point", use its dropdown to choose **Publish pose**.
+1. The **Publish** button is in the small vertical toolbar at the top right of the 3D view
+   (arrow, "3D", ruler, then a **round icon with a tiny triangle in its corner**). Click and hold
+   it, or click the triangle, and choose **Publish pose**. It defaults to point.
 2. **Click** where you want the robot to go, **drag** to point which way it should face at the
    end, then **release**.
 3. The path line (`/planned_path`) appears and the robot starts driving. Terminal 3 logs

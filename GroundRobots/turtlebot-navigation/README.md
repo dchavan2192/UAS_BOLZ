@@ -19,6 +19,7 @@ planning from Nav2 — no LiDAR, no SLAM.
 | `nav2_config/` | Nav2 launch file, params, and the static map (`map.pgm` / `map.yaml`). |
 | `config/` | MicroStrain driver params (`gq4_params.yml`) and the saved yaw calibration (`yaw_offset.json`, reference copy — see [§13](#13-phase-10--yaw-calibration)). |
 | `kobuki_launch.py` | Custom Kobuki launch file (TF publishing off, `/odom` remapped). |
+| `scripts/click_to_go.py` | **Click a goal in Foxglove, robot plans + drives there** (wheel odom, no Nav2). Run steps: [CLICK_TO_GO.md](CLICK_TO_GO.md). |
 
 ---
 

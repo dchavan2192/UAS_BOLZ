@@ -84,8 +84,10 @@ put it down. In the sim the lidar is the fake `/scan`. Settings: [slam/](slam/).
 ```
 slam_toolbox publishes `/map` (frame `map`) and the `map → odom` correction. In Foxglove set
 **Display frame = `map`** and turn on `/map`, `/scan` and `/sim/obstacles`. Drive around by
-clicking goals (click_to_go plans on the map as it grows). The empty lab is seen in one go;
-a room with furniture needs a lap. Then, from a second terminal:
+clicking goals into the grey (unknown) area: click_to_go treats unknown as free and plans on
+the map as it grows. One scan only fills in the first 1.5 to 2 m around the robot, because
+slam_toolbox marks a cell only after at least two rays have passed through it, so drive a
+lap of the room until the walls are black and the floor white. Then, from a second terminal:
 ```bash
 ./run.sh --save-map lab          # writes sim/maps/lab.posegraph + lab.data
 ```

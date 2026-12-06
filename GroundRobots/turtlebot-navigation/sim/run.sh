@@ -32,8 +32,19 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-if ! docker info >/dev/null 2>&1; then
-    echo "Docker isn't running. Start Docker Desktop and try again."
+# Docker Desktop puts its CLI here; add it in case the shell's PATH doesn't have it yet.
+if ! command -v docker >/dev/null 2>&1 && [ -x /Applications/Docker.app/Contents/Resources/bin/docker ]; then
+    export PATH="$PATH:/Applications/Docker.app/Contents/Resources/bin"
+fi
+if ! command -v docker >/dev/null 2>&1; then
+    echo "The docker command isn't installed or isn't on your PATH."
+    echo "Install Docker Desktop, then open a new terminal window and try again."
+    exit 1
+fi
+if ! docker_err=$(docker info 2>&1 >/dev/null); then
+    echo "Can't talk to the Docker engine. Is Docker Desktop open and showing 'Engine running'?"
+    echo "docker info said:"
+    echo "$docker_err" | head -5
     exit 1
 fi
 

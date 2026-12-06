@@ -2,6 +2,7 @@
 # Runs inside the container: fake Kobuki + foxglove_bridge (+ click_to_go unless disabled).
 # Started by run.sh. Settings come from environment variables:
 #   SIM_PLANNER=1|0   SIM_WORLD=path   SIM_SCAN=1|0   SIM_ARGS="extra --ros-args for fake_kobuki"
+#   PLANNER_ARGS="extra --ros-args for click_to_go"
 set -e
 source /opt/ros/jazzy/setup.bash
 cd /nav
@@ -29,7 +30,13 @@ ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=8765 address:=0.0.0
 pids+=($!); names+=(foxglove_bridge)
 
 if [ "${SIM_PLANNER:-1}" = "1" ]; then
-    python3 scripts/click_to_go.py &
+    # shellcheck disable=SC2206
+    planner_extra=(${PLANNER_ARGS:-})
+    if [ ${#planner_extra[@]} -gt 0 ]; then
+        python3 scripts/click_to_go.py --ros-args "${planner_extra[@]}" &
+    else
+        python3 scripts/click_to_go.py &
+    fi
     pids+=($!); names+=(click_to_go)
 fi
 

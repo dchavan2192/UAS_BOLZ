@@ -30,6 +30,7 @@ Also turn on `/sim/robot` to see the robot as a disc. Then publish a pose and it
 | `./run.sh --no-planner` | sim + bridge only, so you can run your own node |
 | `./run.sh --world worlds/example.yaml --scan` | add obstacles and a fake lidar on `/scan` |
 | `./run.sh --args "-p noise_linear:=0.03 -p noise_angular:=0.05"` | any fake_kobuki parameter |
+| `./run.sh --planner-args "-p max_goal_distance:=20.0"` | any click_to_go parameter (see CLICK_TO_GO.md) |
 | `./run.sh --shell` | second terminal into the running sim (`ros2 topic echo /odom`, run your node, …) |
 | `./run.sh --test` | unit tests + an end-to-end test that drives click_to_go to a goal |
 | `./run.sh --rebuild` | rebuild the image (after editing the Dockerfile) |

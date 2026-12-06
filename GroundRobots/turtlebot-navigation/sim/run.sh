@@ -4,6 +4,7 @@
 #   ./run.sh                       fake Kobuki + foxglove_bridge + click_to_go
 #   ./run.sh --no-planner          without click_to_go (run your own node instead)
 #   ./run.sh --world worlds/example.yaml --scan     obstacles + fake lidar on /scan
+#   ./run.sh --planner-args "-p max_goal_distance:=20.0"   parameters for click_to_go
 #   ./run.sh --shell               open a shell in a running sim (ros2 topic echo, etc.)
 #   ./run.sh --test                run the unit + end-to-end tests
 #   ./run.sh --rebuild             rebuild the Docker image first
@@ -16,7 +17,7 @@ NAME=kobuki-sim
 SIM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAV_DIR="$(dirname "$SIM_DIR")"
 
-planner=1 world="" scan=0 mode=run rebuild=0 extra=""
+planner=1 world="" scan=0 mode=run rebuild=0 extra="" planner_extra=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-planner) planner=0 ;;
@@ -26,7 +27,8 @@ while [ $# -gt 0 ]; do
         --test) mode=test ;;
         --rebuild) rebuild=1 ;;
         --args) extra="$2"; shift ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        --planner-args) planner_extra="$2"; shift ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)"; exit 1 ;;
     esac
     shift
@@ -66,5 +68,5 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 exec docker run --rm -it --name "$NAME" \
     -p 8765:8765 \
     -v "$NAV_DIR":/nav \
-    -e SIM_PLANNER="$planner" -e SIM_WORLD="$world" -e SIM_SCAN="$scan" -e SIM_ARGS="$extra" \
+    -e SIM_PLANNER="$planner" -e SIM_WORLD="$world" -e SIM_SCAN="$scan" -e SIM_ARGS="$extra" -e PLANNER_ARGS="$planner_extra" \
     "$IMAGE"

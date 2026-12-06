@@ -129,6 +129,29 @@ the final goal. The robot drives through the points in order.
 ros2 topic pub --once /cancel_goal std_msgs/msg/Empty {}
 ```
 
+### Optional: avoid the lab's walls and furniture (Terminal 4)
+
+`scripts/map_publisher.py` publishes the room from [`sim/worlds/lab.yaml`](sim/worlds/lab.yaml)
+(the same file the simulator uses) on `/map`, and `click_to_go` then plans around it with A*.
+
+1. **Before** starting the Kobuki driver (Terminal 1), put the robot at the world file's start
+   spot: for `lab.yaml`, 0.5 m from the west wall, halfway between the long walls, facing along
+   the long wall. Odometry starts at (0, 0) wherever the driver starts, and the map assumes that
+   spot. If the map and the room stop lining up (odometry drift), drive back, stop the driver,
+   and start it again at the start spot.
+2. Start it:
+   ```bash
+   source /opt/ros/jazzy/setup.bash
+   python3 ~/UAS_BOLZ/GroundRobots/turtlebot-navigation/scripts/map_publisher.py
+   ```
+3. In Foxglove turn on `/map`, `/planner_costmap` and `/map_obstacles`.
+
+To mark an object by hand (until the overhead camera exists), set the 3D panel's
+**Publish → Point topic** to `/add_obstacle` and click where it is: it's added to the map and
+the robot replans around it. `ros2 topic pub --once /clear_obstacles std_msgs/msg/Empty {}`
+removes those. `lab.yaml` is a rough 6 × 5 m estimate with walls only; measure the room and
+add furniture to it.
+
 ## Tuning
 
 Pass parameters on the command line, for example:
@@ -161,8 +184,8 @@ python3 click_to_go.py --ros-args -p max_linear:=0.15 -p lookahead:=0.4
   the driver started. Over a few metres and turns, the position will drift by several cm or more.
   For accurate positions, switch to Marvelmind fusion later (`-p odom_topic:=/marvelmind_odom`
   and Display frame `map`).
-- **Obstacle avoidance needs a map.** On the real robot there's no `/map` yet, so it still
-  drives straight lines there; keep the path clear. The Kobuki's bumper still stops the motors
+- **Obstacle avoidance needs a map.** On the real robot, run `map_publisher.py` (above);
+  without it, it drives straight lines, so keep the path clear. The Kobuki's bumper still stops the motors
   on contact. When the RPLIDAR C1 arrives, anything that publishes `/map` (e.g. slam_toolbox)
   plugs straight in. If that map is in a `map` frame, a TF `map → odom` is needed, which SLAM
   provides. Try it all in the simulator now: [sim/README.md](sim/README.md).

@@ -222,3 +222,43 @@ def test_replans_when_obstacle_appears(stack_world):
     assert n_paths >= 2, 'planner never replanned'
     gap = _min_gap(trail, obstacle[0], obstacle[1], 0.15)
     assert gap > 0.0, f'robot touched the new obstacle (gap {gap:.3f} m)'
+
+
+# ---------------------------------------------------------------------------
+# The real-robot setup: map_publisher.py provides /map instead of the sim
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def stack_map_publisher():
+    os.environ.setdefault('ROS_DOMAIN_ID', '42')
+    procs = [_spawn('python3', 'sim/fake_kobuki.py', '--ros-args', '-p', 'publish_map:=false'),
+             _spawn('python3', 'scripts/map_publisher.py'),
+             _spawn('python3', 'scripts/click_to_go.py')]
+    yield
+    print(''.join(_stop(p) for p in reversed(procs)))
+
+
+def test_map_publisher_obstacle_is_avoided(stack_map_publisher):
+    from geometry_msgs.msg import PointStamped
+
+    obstacle = (1.5, 0.0)
+    sent = {}
+
+    def add_before_start(node, _pose):
+        # Add an obstacle through map_publisher before the goal is sent.
+        if 'pub' not in sent:
+            sent['pub'] = node.create_publisher(PointStamped, '/add_obstacle', 10)
+            sent['t'] = time.time()
+        if not sent.get('done') and sent['pub'].get_subscription_count() and time.time() - sent['t'] > 1:
+            p = PointStamped()
+            p.header.frame_id = 'odom'
+            p.point.x, p.point.y = obstacle
+            sent['pub'].publish(p)
+            sent['done'] = True
+
+    reached, trail, n_paths = _drive((3.0, 0.0), on_tick=add_before_start)
+    assert sent.get('done')
+    assert reached, f'robot ended at {trail[-1]}'
+    gap = _min_gap(trail, obstacle[0], obstacle[1], 0.15)
+    assert gap > 0.0, f'robot touched the obstacle (gap {gap:.3f} m)'

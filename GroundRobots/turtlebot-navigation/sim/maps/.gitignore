@@ -1,0 +1,5 @@
+# Saved SLAM maps (run.sh --save-map NAME writes NAME.posegraph + NAME.data here).
+# They are several MB, so they are not committed by default. To share one:
+#   git add -f sim/maps/NAME.posegraph sim/maps/NAME.data
+*.posegraph
+*.data

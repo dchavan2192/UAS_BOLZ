@@ -4,6 +4,10 @@
 #   ./run.sh                       fake Kobuki + foxglove_bridge + click_to_go
 #   ./run.sh --no-planner          without click_to_go (run your own node instead)
 #   ./run.sh --world worlds/example.yaml --scan     obstacles + fake lidar on /scan
+#   ./run.sh --world worlds/lab.yaml --slam          map the room with lidar SLAM (slam_toolbox)
+#   ./run.sh --save-map lab        (2nd terminal) save the SLAM map as sim/maps/lab
+#   ./run.sh --world worlds/lab.yaml --localize lab --start "3 1 1.57"
+#                                  localise on a saved map; robot put down at x y yaw
 #   ./run.sh --shell               open a shell in a running sim (ros2 topic echo, etc.)
 #   ./run.sh --test                run the unit + end-to-end tests
 #   ./run.sh --rebuild             rebuild the Docker image first
@@ -11,12 +15,13 @@
 # Then connect Foxglove desktop to ws://localhost:8765 (no SSH tunnel needed).
 set -euo pipefail
 
-IMAGE=uas-kobuki-sim
+# Bump the tag when the Dockerfile changes, so everyone's image is rebuilt automatically.
+IMAGE=uas-kobuki-sim:2
 NAME=kobuki-sim
 SIM_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NAV_DIR="$(dirname "$SIM_DIR")"
 
-planner=1 world="" scan=0 mode=run rebuild=0 extra=""
+planner=1 world="" scan=0 mode=run rebuild=0 extra="" slam="" map="" start=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-planner) planner=0 ;;
@@ -26,7 +31,11 @@ while [ $# -gt 0 ]; do
         --test) mode=test ;;
         --rebuild) rebuild=1 ;;
         --args) extra="$2"; shift ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        --slam) slam=map ;;
+        --localize) slam=localize; map="$2"; shift ;;
+        --start) start="$2"; shift ;;
+        --save-map) mode=save; map="$2"; shift ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)"; exit 1 ;;
     esac
     shift
@@ -52,6 +61,14 @@ if [ "$mode" = shell ]; then
     exec docker exec -it "$NAME" bash -c 'source /opt/ros/jazzy/setup.bash && cd /nav && exec bash'
 fi
 
+if [ "$mode" = save ]; then
+    case "$map" in ""|*/*|*" "*) echo "Usage: ./run.sh --save-map NAME (letters, digits, - and _)"; exit 1 ;; esac
+    # slam_toolbox writes NAME.posegraph + NAME.data; sim/maps is in the mounted repo.
+    exec docker exec "$NAME" bash -c "source /opt/ros/jazzy/setup.bash && mkdir -p /nav/sim/maps && \
+        ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph \
+        \"{filename: '/nav/sim/maps/$map'}\" && ls -l /nav/sim/maps/$map.*"
+fi
+
 if [ "$rebuild" = 1 ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "Building $IMAGE (first time takes a few minutes)..."
     docker build -t "$IMAGE" "$SIM_DIR"
@@ -67,4 +84,5 @@ exec docker run --rm -it --name "$NAME" \
     -p 8765:8765 \
     -v "$NAV_DIR":/nav \
     -e SIM_PLANNER="$planner" -e SIM_WORLD="$world" -e SIM_SCAN="$scan" -e SIM_ARGS="$extra" \
+    -e SIM_SLAM="$slam" -e SIM_MAP="$map" -e SIM_START="$start" \
     "$IMAGE"

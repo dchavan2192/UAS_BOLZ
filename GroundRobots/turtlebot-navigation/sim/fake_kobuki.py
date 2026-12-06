@@ -25,6 +25,10 @@ It also publishes the obstacles as a map on /map (nav_msgs/OccupancyGrid,
 latched), the same message a lidar map will provide later, so planners can
 be built against it now. The map covers at least 12 x 12 m around the start.
 
+Start pose: start_x, start_y, start_yaw put the robot somewhere else in the world
+(odom still starts at 0, like the real driver). Use with world_frame:=map and a
+localiser (run.sh --localize) to test "put the robot down anywhere".
+
 Foreign objects (stand-in for the overhead camera spotting something new):
   /sim/add_obstacle     geometry_msgs/PointStamped  drops a circular obstacle
                         (radius added_obstacle_radius) there; /map, /scan and the
@@ -198,7 +202,7 @@ class SimBase:
     def __init__(self, max_linear=KOBUKI_MAX_LINEAR, max_angular=KOBUKI_MAX_ANGULAR,
                  max_linear_accel=0.0, max_angular_accel=0.0, cmd_timeout=0.6,
                  noise_linear=0.0, noise_angular=0.0, radius=KOBUKI_RADIUS,
-                 obstacles=None, rng=None):
+                 obstacles=None, rng=None, start_pose=(0.0, 0.0, 0.0)):
         self.max_linear = max_linear
         self.max_angular = max_angular
         self.max_linear_accel = max_linear_accel
@@ -209,10 +213,11 @@ class SimBase:
         self.radius = radius
         self.obstacles = obstacles or []
         self.rng = rng or random.Random()
-        # The robot starts at the world origin facing +x, and odom starts there too
-        # (like the real driver). World coordinates == odom coordinates until noise
-        # makes odom drift.
-        self.true_pose = (0.0, 0.0, 0.0)
+        # The robot starts at start_pose in the world (default: the origin facing +x).
+        # Odom always starts at (0, 0, 0) wherever that is, like the real driver, so
+        # world coordinates == odom coordinates only for the default start and until
+        # noise makes odom drift.
+        self.true_pose = tuple(float(v) for v in start_pose)
         self.odom_pose = (0.0, 0.0, 0.0)
         self.v = 0.0
         self.w = 0.0
@@ -284,7 +289,14 @@ def main(args=None):
             self.scan_range_max = float(p('scan_range_max', 12.0).value)
             self.scan_noise = float(p('scan_noise', 0.0).value)   # m std dev
             self.publish_map = bool(p('publish_map', True).value)
-            self.map_frame = p('map_frame', self.odom_frame).value
+            # Frame of the world: obstacles, ground truth and the sim's /map. Defaults to
+            # odom (world == odom when the robot starts at the origin). With SLAM /
+            # localisation running, set it to "map" so the true world is drawn where
+            # the localiser should put it.
+            self.world_frame = p('world_frame', self.odom_frame).value
+            self.map_frame = p('map_frame', self.world_frame).value
+            start = (float(p('start_x', 0.0).value), float(p('start_y', 0.0).value),
+                     float(p('start_yaw', 0.0).value))
             self.map_resolution = float(p('map_resolution', 0.05).value)
             self.map_margin = float(p('map_margin', 1.0).value)
             self.added_radius = float(p('added_obstacle_radius', 0.15).value)
@@ -301,6 +313,7 @@ def main(args=None):
                 noise_angular=float(p('noise_angular', 0.0).value),
                 obstacles=obstacles,
                 rng=random.Random(seed) if seed else None,
+                start_pose=start,
             )
             self.rng = random.Random(seed + 1) if seed else random.Random()
             self.was_bumped = False
@@ -352,10 +365,10 @@ def main(args=None):
             self.map_pub.publish(m)
 
         def on_add_obstacle(self, msg):
-            if msg.header.frame_id and msg.header.frame_id.lstrip('/') not in (self.odom_frame, self.map_frame):
+            if msg.header.frame_id and msg.header.frame_id.lstrip('/') not in (self.world_frame, self.map_frame):
                 self.get_logger().warn(
                     f'/sim/add_obstacle point is in frame "{msg.header.frame_id}"; '
-                    f'treating it as "{self.odom_frame}".')
+                    f'treating it as "{self.world_frame}".')
             o = {'type': 'circle', 'x': msg.point.x, 'y': msg.point.y, 'r': self.added_radius}
             tx, ty, _ = self.sim.true_pose
             if collides(tx, ty, self.sim.radius, [o]):
@@ -423,7 +436,7 @@ def main(args=None):
             tx, ty, tyaw = self.sim.true_pose
             gt = PoseStamped()
             gt.header.stamp = now
-            gt.header.frame_id = self.odom_frame
+            gt.header.frame_id = self.world_frame
             gt.pose.position.x, gt.pose.position.y = tx, ty
             _, _, gt.pose.orientation.z, gt.pose.orientation.w = quat_from_yaw(tyaw)
             self.truth_pub.publish(gt)
@@ -443,13 +456,13 @@ def main(args=None):
             arr = MarkerArray()
             if clear:
                 d = Marker()
-                d.header.frame_id = self.odom_frame
+                d.header.frame_id = self.world_frame
                 d.action = Marker.DELETEALL
                 arr.markers.append(d)
             n_world = len(self.world_obstacles)
             for i, o in enumerate(self.sim.obstacles):
                 om = Marker()
-                om.header.frame_id = self.odom_frame
+                om.header.frame_id = self.world_frame
                 om.ns, om.id, om.action = 'obstacles', i, Marker.ADD
                 om.pose.position.x, om.pose.position.y, om.pose.position.z = o['x'], o['y'], 0.15
                 om.pose.orientation.w = 1.0

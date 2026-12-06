@@ -21,6 +21,16 @@ base). Optional extras, all off by default:
     drawn on /sim/obstacles, the robot stops on contact (like the bumper),
     and with enable_scan:=true a fake 2D lidar is published on /scan.
 
+It also publishes the obstacles as a map on /map (nav_msgs/OccupancyGrid,
+latched), the same message a lidar map will provide later, so planners can
+be built against it now. The map covers at least 12 x 12 m around the start.
+
+Foreign objects (stand-in for the overhead camera spotting something new):
+  /sim/add_obstacle     geometry_msgs/PointStamped  drops a circular obstacle
+                        (radius added_obstacle_radius) there; /map, /scan and the
+                        bumper all see it straight away
+  /sim/clear_obstacles  std_msgs/Empty  removes the added ones
+
 Run (inside the sim container, or anywhere with ROS 2 Jazzy):
   python3 fake_kobuki.py
   python3 fake_kobuki.py --ros-args -p world:=worlds/example.yaml -p enable_scan:=true
@@ -122,6 +132,45 @@ def ray_distance(ox, oy, angle, obstacles, max_range):
     return best if best <= max_range else math.inf
 
 
+def map_bounds(obstacles, margin=1.0, half_size=6.0):
+    """(xmin, ymin, xmax, ymax) of a map covering a +-half_size square around the
+    start (click_to_go's max_goal_distance is 6 m) and all obstacles plus a margin."""
+    xs, ys = [-half_size, half_size], [-half_size, half_size]
+    for o in obstacles:
+        hw = o['r'] if o['type'] == 'circle' else o['w'] / 2.0
+        hh = o['r'] if o['type'] == 'circle' else o['h'] / 2.0
+        xs += [o['x'] - hw, o['x'] + hw]
+        ys += [o['y'] - hh, o['y'] + hh]
+    return min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin
+
+
+def rasterize(obstacles, bounds, resolution):
+    """Occupancy grid of the obstacles: (width, height, data) in
+    nav_msgs/OccupancyGrid layout (row-major from the (xmin, ymin) corner,
+    100 = occupied, 0 = free). A cell is occupied if an obstacle comes within
+    half a cell of its centre, so thin walls never fall between cells."""
+    xmin, ymin, xmax, ymax = bounds
+    width = int(math.ceil((xmax - xmin) / resolution))
+    height = int(math.ceil((ymax - ymin) / resolution))
+    data = [0] * (width * height)
+    half = resolution / 2.0
+    for o in obstacles:
+        # Only visit cells under the obstacle's bounding box.
+        hw = (o['r'] if o['type'] == 'circle' else o['w'] / 2.0) + resolution
+        hh = (o['r'] if o['type'] == 'circle' else o['h'] / 2.0) + resolution
+        c0 = max(0, int((o['x'] - hw - xmin) / resolution))
+        c1 = min(width - 1, int((o['x'] + hw - xmin) / resolution))
+        r0 = max(0, int((o['y'] - hh - ymin) / resolution))
+        r1 = min(height - 1, int((o['y'] + hh - ymin) / resolution))
+        for row in range(r0, r1 + 1):
+            cy = ymin + (row + 0.5) * resolution
+            for col in range(c0, c1 + 1):
+                cx = xmin + (col + 0.5) * resolution
+                if collides(cx, cy, half, [o]):
+                    data[row * width + col] = 100
+    return width, height, data
+
+
 def load_world(path):
     """Loads obstacles from a YAML world file (see worlds/example.yaml)."""
     if not path:
@@ -212,8 +261,10 @@ def main(args=None):
     import rclpy
     from rclpy.node import Node
     from rclpy.executors import ExternalShutdownException
-    from geometry_msgs.msg import Twist, TransformStamped, PoseStamped
-    from nav_msgs.msg import Odometry
+    from geometry_msgs.msg import Twist, TransformStamped, PoseStamped, PointStamped
+    from nav_msgs.msg import Odometry, OccupancyGrid
+    from std_msgs.msg import Empty
+    from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
     from sensor_msgs.msg import LaserScan
     from visualization_msgs.msg import Marker, MarkerArray
     import tf2_ros
@@ -232,6 +283,11 @@ def main(args=None):
             self.scan_samples = int(p('scan_samples', 360).value)
             self.scan_range_max = float(p('scan_range_max', 12.0).value)
             self.scan_noise = float(p('scan_noise', 0.0).value)   # m std dev
+            self.publish_map = bool(p('publish_map', True).value)
+            self.map_frame = p('map_frame', self.odom_frame).value
+            self.map_resolution = float(p('map_resolution', 0.05).value)
+            self.map_margin = float(p('map_margin', 1.0).value)
+            self.added_radius = float(p('added_obstacle_radius', 0.15).value)
 
             obstacles = load_world(world)
             seed = int(p('seed', 0).value)
@@ -248,6 +304,9 @@ def main(args=None):
             )
             self.rng = random.Random(seed + 1) if seed else random.Random()
             self.was_bumped = False
+            self.world_obstacles = list(obstacles)
+            self.added = []
+            self.map_bounds = map_bounds(obstacles, self.map_margin)
 
             self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
             self.truth_pub = self.create_publisher(PoseStamped, '/sim/ground_truth', 10)
@@ -256,11 +315,17 @@ def main(args=None):
             self.scan_pub = self.create_publisher(LaserScan, 'scan', 10) if self.enable_scan else None
             self.tf_pub = tf2_ros.TransformBroadcaster(self) if self.publish_tf else None
             self.create_subscription(Twist, 'commands/velocity', self.on_cmd, 10)
+            self.create_subscription(PointStamped, '/sim/add_obstacle', self.on_add_obstacle, 10)
+            self.create_subscription(Empty, '/sim/clear_obstacles', self.on_clear_obstacles, 10)
+            latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                 reliability=ReliabilityPolicy.RELIABLE)
+            self.map_pub = self.create_publisher(OccupancyGrid, '/map', latched) if self.publish_map else None
 
             self.create_timer(1.0 / self.rate_hz, self.tick)
             self.create_timer(1.0, self.publish_markers)
             if self.enable_scan:
                 self.create_timer(1.0 / self.scan_rate, self.publish_scan)
+            self.send_map()
 
             self.get_logger().info(
                 f'fake_kobuki ready: {self.odom_frame} -> {self.base_frame} at {self.rate_hz:.0f} Hz, '
@@ -269,6 +334,48 @@ def main(args=None):
 
         def on_cmd(self, msg):
             self.sim.set_cmd(msg.linear.x, msg.angular.z)
+
+        def send_map(self):
+            if not self.map_pub:
+                return
+            xmin, ymin, _, _ = self.map_bounds
+            w, h, data = rasterize(self.sim.obstacles, self.map_bounds, self.map_resolution)
+            m = OccupancyGrid()
+            m.header.stamp = self.get_clock().now().to_msg()
+            m.header.frame_id = self.map_frame
+            m.info.map_load_time = m.header.stamp
+            m.info.resolution = self.map_resolution
+            m.info.width, m.info.height = w, h
+            m.info.origin.position.x, m.info.origin.position.y = xmin, ymin
+            m.info.origin.orientation.w = 1.0
+            m.data = data
+            self.map_pub.publish(m)
+
+        def on_add_obstacle(self, msg):
+            if msg.header.frame_id and msg.header.frame_id.lstrip('/') not in (self.odom_frame, self.map_frame):
+                self.get_logger().warn(
+                    f'/sim/add_obstacle point is in frame "{msg.header.frame_id}"; '
+                    f'treating it as "{self.odom_frame}".')
+            o = {'type': 'circle', 'x': msg.point.x, 'y': msg.point.y, 'r': self.added_radius}
+            tx, ty, _ = self.sim.true_pose
+            if collides(tx, ty, self.sim.radius, [o]):
+                self.get_logger().warn('Not adding an obstacle on top of the robot.')
+                return
+            self.added.append(o)
+            self.sim.obstacles = self.world_obstacles + self.added
+            self.get_logger().info(
+                f'Added obstacle at ({o["x"]:.2f}, {o["y"]:.2f}), r={o["r"]:.2f} m '
+                f'({len(self.added)} added so far).')
+            self.send_map()
+            self.publish_markers()
+
+        def on_clear_obstacles(self, _msg):
+            n = len(self.added)
+            self.added = []
+            self.sim.obstacles = list(self.world_obstacles)
+            self.get_logger().info(f'Removed {n} added obstacle(s).')
+            self.send_map()
+            self.publish_markers(clear=True)
 
         def tick(self):
             self.sim.step(1.0 / self.rate_hz)
@@ -321,7 +428,7 @@ def main(args=None):
             _, _, gt.pose.orientation.z, gt.pose.orientation.w = quat_from_yaw(tyaw)
             self.truth_pub.publish(gt)
 
-        def publish_markers(self):
+        def publish_markers(self, clear=False):
             m = Marker()
             m.header.frame_id = self.base_frame
             m.ns, m.id, m.type, m.action = 'robot', 0, Marker.CYLINDER, Marker.ADD
@@ -334,6 +441,12 @@ def main(args=None):
             self.marker_pub.publish(m)
 
             arr = MarkerArray()
+            if clear:
+                d = Marker()
+                d.header.frame_id = self.odom_frame
+                d.action = Marker.DELETEALL
+                arr.markers.append(d)
+            n_world = len(self.world_obstacles)
             for i, o in enumerate(self.sim.obstacles):
                 om = Marker()
                 om.header.frame_id = self.odom_frame
@@ -347,7 +460,10 @@ def main(args=None):
                     om.type = Marker.CUBE
                     om.scale.x, om.scale.y = o['w'], o['h']
                 om.scale.z = 0.3
-                om.color.r, om.color.g, om.color.b, om.color.a = 0.9, 0.3, 0.2, 0.9
+                if i < n_world:
+                    om.color.r, om.color.g, om.color.b, om.color.a = 0.9, 0.3, 0.2, 0.9
+                else:   # added mid-run: yellow
+                    om.color.r, om.color.g, om.color.b, om.color.a = 1.0, 0.85, 0.1, 0.9
                 arr.markers.append(om)
             if arr.markers:
                 self.obstacle_pub.publish(arr)

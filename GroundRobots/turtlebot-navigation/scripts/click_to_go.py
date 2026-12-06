@@ -2,19 +2,29 @@
 """
 click_to_go.py - click a goal in Foxglove, the Kobuki plans a path and drives there.
 
-Lightweight replacement for Nav2 when there is no map yet:
+Lightweight replacement for Nav2:
 
   Foxglove 3D panel "Publish pose"  -> /move_base_simple/goal or /goal_pose
   Foxglove 3D panel "Publish point" -> /clicked_point   (adds a waypoint)
 
-  plan:   straight-line segments from the robot through any waypoints to the goal,
+  plan:   with a map on /map (nav_msgs/OccupancyGrid): A* around obstacles,
+          inflated by the robot radius (see grid_planner.py). Without a map:
+          straight-line segments, as before. Through any waypoints to the goal,
           sampled every 5 cm, published as nav_msgs/Path on /planned_path
+  replan: whenever the map changes (e.g. a new object shows up) and the rest of
+          the path is now blocked, it plans again from where the robot is. If
+          there is no way through, it stops and keeps retrying for a while.
   follow: pure pursuit on /odom, Twist on /commands/velocity, with speed and
           acceleration limits; stops on arrival, on a new goal, on stale odom,
           and on Ctrl-C
 
 Extra topics for display: /planned_goal (PoseStamped), /robot_trail (Path of where
-the robot actually drove). Send anything on /cancel_goal (std_msgs/Empty) to stop.
+the robot actually drove), /planner_costmap (OccupancyGrid: the map as the planner
+sees it, inflated). Send anything on /cancel_goal (std_msgs/Empty) to stop.
+
+The map can come from anything that publishes an OccupancyGrid: the simulator
+(sim/fake_kobuki.py) today, a lidar map (slam_toolbox / map_server) later. If the
+map's frame isn't the odometry frame, a TF between them is needed.
 
 Run (no colcon build needed):
   source /opt/ros/jazzy/setup.bash
@@ -26,7 +36,12 @@ Later, with Marvelmind running, point it at the fused odometry instead:
 """
 
 import math
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from grid_planner import (GridMap, PlanError, plan_route, path_clearance,  # noqa: E402
+                          first_blocked_index)
 
 # ---------------------------------------------------------------------------
 # Pure geometry / control (no ROS imports, so it can be unit-tested anywhere)
@@ -156,6 +171,19 @@ class PurePursuit:
         return 0.0, 0.0
 
 
+def apply_tf2d(tf, x, y):
+    """tf = (tx, ty, yaw): rotate by yaw then translate."""
+    tx, ty, yaw = tf
+    c, s = math.cos(yaw), math.sin(yaw)
+    return tx + c * x - s * y, ty + s * x + c * y
+
+
+def invert_tf2d(tf):
+    tx, ty, yaw = tf
+    c, s = math.cos(yaw), math.sin(yaw)
+    return -(c * tx + s * ty), -(-s * tx + c * ty), -yaw
+
+
 def rate_limit(current, target, max_step):
     if target > current + max_step:
         return current + max_step
@@ -175,8 +203,9 @@ def main(args=None):
     from rclpy.duration import Duration
     from rclpy.time import Time
     from geometry_msgs.msg import Twist, PoseStamped, PointStamped
-    from nav_msgs.msg import Odometry, Path
+    from nav_msgs.msg import Odometry, Path, OccupancyGrid
     from std_msgs.msg import Empty
+    from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
     from rclpy.executors import ExternalShutdownException
     from rclpy.signals import SignalHandlerOptions
     import tf2_ros
@@ -192,6 +221,15 @@ def main(args=None):
             self.max_ang_accel = float(p('max_angular_accel', 2.0).value)  # rad/s^2
             self.odom_timeout = float(p('odom_timeout', 0.5).value)
             self.max_goal_distance = float(p('max_goal_distance', 6.0).value)
+            # Map / A* settings.
+            self.use_map = bool(p('use_map', True).value)
+            self.map_topic = p('map_topic', '/map').value
+            self.inflation_radius = float(p('inflation_radius', 0.22).value)  # robot 0.177 + margin
+            self.cost_radius = float(p('cost_radius', 0.5).value)
+            self.cost_weight = float(p('cost_weight', 3.0).value)
+            self.unknown_is_free = bool(p('unknown_is_free', True).value)
+            self.goal_snap = float(p('goal_snap_distance', 0.3).value)
+            self.blocked_timeout = float(p('blocked_timeout', 15.0).value)
             self.follower = PurePursuit(
                 lookahead=float(p('lookahead', 0.30).value),
                 max_linear=float(p('max_linear', 0.20).value),
@@ -209,6 +247,14 @@ def main(args=None):
             self.cmd_ang = 0.0
             self.trail = []
             self.prev_state = 'idle'
+            self.grid = None          # GridMap built from the latest /map
+            self.grid_frame = None
+            self.goals = []           # remaining (x, y) goals of the active route, odom frame
+            self.goal_yaw = None
+            self.goal_ends = []       # path index where each goal's segment ends
+            self.path_map = []        # active path in the map frame (for blocked checks)
+            self.path_baseline = []   # its clearance when planned
+            self.blocked_since = None  # time a route became impassable
 
             self.tf_buffer = tf2_ros.Buffer()
             self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -217,6 +263,11 @@ def main(args=None):
             self.path_pub = self.create_publisher(Path, '/planned_path', 10)
             self.goal_pub = self.create_publisher(PoseStamped, '/planned_goal', 10)
             self.trail_pub = self.create_publisher(Path, '/robot_trail', 10)
+            latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                                 reliability=ReliabilityPolicy.RELIABLE)
+            self.costmap_pub = self.create_publisher(OccupancyGrid, '/planner_costmap', latched)
+            if self.use_map:
+                self.create_subscription(OccupancyGrid, self.map_topic, self.on_map, latched)
 
             self.create_subscription(Odometry, self.odom_topic, self.on_odom, 20)
             self.create_subscription(PoseStamped, '/move_base_simple/goal', self.on_goal, 10)
@@ -225,11 +276,14 @@ def main(args=None):
             self.create_subscription(Empty, '/cancel_goal', self.on_cancel, 10)
             self.create_timer(1.0 / self.rate_hz, self.control_loop)
             self.create_timer(0.5, self.publish_trail)
+            self.create_timer(0.5, self.check_path)
 
             self.get_logger().info(
                 f'click_to_go ready. odom={self.odom_topic} cmd={self.cmd_topic} '
-                f'max_linear={self.follower.max_linear} m/s. '
-                'Click a pose in Foxglove (topic /move_base_simple/goal or /goal_pose).')
+                f'max_linear={self.follower.max_linear} m/s, '
+                + (f'A* on {self.map_topic} once a map arrives (straight lines until then). '
+                   if self.use_map else 'straight-line planning (use_map off). ')
+                + 'Click a pose in Foxglove (topic /move_base_simple/goal or /goal_pose).')
 
         # ---------------- inputs ----------------
         def on_odom(self, msg):
@@ -244,6 +298,48 @@ def main(args=None):
                 self.trail.append(self.pose[:2])
                 if len(self.trail) > 3000:
                     self.trail = self.trail[-3000:]
+
+        def on_map(self, msg):
+            info = msg.info
+            q = info.origin.orientation
+            first = self.grid is None
+            try:
+                grid = GridMap(info.width, info.height, info.resolution,
+                               info.origin.position.x, info.origin.position.y, msg.data,
+                               inflation_radius=self.inflation_radius,
+                               cost_radius=self.cost_radius,
+                               unknown_is_free=self.unknown_is_free,
+                               origin_yaw=yaw_from_quat(q.x, q.y, q.z, q.w))
+            except ValueError as e:
+                self.get_logger().error(f'Bad map on {self.map_topic}: {e}')
+                return
+            self.grid = grid
+            self.grid_frame = (msg.header.frame_id or self.frame).lstrip('/')
+            if first:
+                self.get_logger().info(
+                    f'Map received: {info.width}x{info.height} cells at {info.resolution:.3f} m '
+                    f'in frame "{self.grid_frame}". Planning with A* from now on.')
+            cm = OccupancyGrid()
+            cm.header = msg.header
+            cm.info = msg.info
+            cm.data = grid.inflated_grid()
+            self.costmap_pub.publish(cm)
+            self.check_path()
+
+        def odom_to_map_tf(self):
+            """2D transform taking odom-frame points into the map frame, or None."""
+            if self.grid_frame == self.frame:
+                return (0.0, 0.0, 0.0)
+            try:
+                t = self.tf_buffer.lookup_transform(self.grid_frame, self.frame, Time(),
+                                                    timeout=Duration(seconds=0.2))
+            except Exception as e:  # noqa: BLE001
+                self.get_logger().error(
+                    f'Map is in frame "{self.grid_frame}" but there is no TF to "{self.frame}" '
+                    f'({e}). Planning without the map.', throttle_duration_sec=5.0)
+                return None
+            tr, rq = t.transform.translation, t.transform.rotation
+            return (tr.x, tr.y, yaw_from_quat(rq.x, rq.y, rq.z, rq.w))
 
         def to_odom_frame(self, frame_id, x, y, yaw=None):
             """Transform a 2D point/pose into the odometry frame. None on failure."""
@@ -301,21 +397,107 @@ def main(args=None):
                 f'Waypoint {len(self.waypoints)} queued at ({px:.2f}, {py:.2f}). '
                 'Publish a pose to set the final goal and go.')
             # Preview the queued route without moving.
-            self.publish_path(plan_polyline(self.pose[:2], self.waypoints))
+            try:
+                preview, _, _, _ = self.plan(self.waypoints)
+            except PlanError as e:
+                self.get_logger().warn(f'Can\'t plan to that waypoint yet: {e}')
+                return
+            self.publish_path(preview)
 
         def on_cancel(self, _msg):
             self.follower.cancel()
             self.waypoints = []
+            self.clear_route()
             self.get_logger().info('Goal cancelled, stopping.')
             self.hard_stop()
 
         # ---------------- planning ----------------
+        def plan(self, goals):
+            """Plans from the robot through goals (odom frame).
+
+            Returns (path_odom, ends, path_map, baseline). Uses A* when there is a
+            map, straight lines otherwise. Raises PlanError if A* finds no way."""
+            start = self.pose[:2]
+            tf = self.odom_to_map_tf() if self.grid is not None else None
+            if tf is None:
+                path = plan_polyline(start, goals)
+                ends, n = [], 0
+                for a, b in zip([start] + goals[:-1], goals):
+                    n += max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / 0.05)))
+                    ends.append(n)
+                return path, ends, [], []
+            m_start = apply_tf2d(tf, *start)
+            m_goals = [apply_tf2d(tf, *g) for g in goals]
+            path_map, ends = plan_route(self.grid, m_start, m_goals, spacing=0.05,
+                                        cost_weight=self.cost_weight,
+                                        snap_distance=self.goal_snap)
+            inv = invert_tf2d(tf)
+            path = [apply_tf2d(inv, *pt) for pt in path_map]
+            return path, ends, path_map, path_clearance(self.grid, path_map)
+
+        def clear_route(self):
+            self.goals, self.goal_ends = [], []
+            self.path_map, self.path_baseline = [], []
+            self.blocked_since = None
+
+        def follow(self, goals, goal_yaw):
+            """Plans and starts following. Returns the path, or raises PlanError."""
+            path, ends, path_map, baseline = self.plan(goals)
+            self.goals, self.goal_yaw, self.goal_ends = list(goals), goal_yaw, ends
+            self.path_map, self.path_baseline = path_map, baseline
+            self.blocked_since = None
+            self.follower.set_path(path, goal_yaw)
+            self.publish_path(path)
+            return path
+
+        def check_path(self):
+            """Replans if the map changed and the rest of the path is now blocked,
+            and retries a route that had no way through."""
+            if self.grid is None or not self.goals or self.pose is None:
+                return
+            f = self.follower
+            if self.blocked_since is None:
+                if f.state != 'follow' or not self.path_map:
+                    return
+                # Drop waypoints the robot has already passed.
+                while len(self.goal_ends) > 1 and f.idx >= self.goal_ends[0]:
+                    self.goals.pop(0)
+                    self.goal_ends.pop(0)
+                i = first_blocked_index(self.grid, self.path_map, f.idx, self.path_baseline)
+                if i is None:
+                    return
+                bx, by = f.path[i]
+                self.get_logger().warn(
+                    f'Path is blocked near ({bx:.2f}, {by:.2f}), replanning.')
+            try:
+                path = self.follow(self.goals, self.goal_yaw)
+            except PlanError as e:
+                now = self.get_clock().now()
+                if self.blocked_since is None:
+                    self.blocked_since = now
+                    f.cancel()
+                    self.hard_stop()
+                    self.publish_path([])
+                    self.get_logger().error(
+                        f'{e}. Stopped; will keep retrying for {self.blocked_timeout:.0f} s.')
+                elif (now - self.blocked_since).nanoseconds * 1e-9 > self.blocked_timeout:
+                    self.get_logger().error('Still no way through, giving up on this goal.')
+                    self.clear_route()
+                return
+            length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
+            self.get_logger().info(f'Replanned: path {length:.2f} m.')
+
         def start_path(self, waypoints, goal_yaw):
             # A new goal always interrupts the old one: brake first.
             self.hard_stop()
-            path = plan_polyline(self.pose[:2], waypoints)
-            self.follower.set_path(path, goal_yaw)
-            self.publish_path(path)
+            self.follower.cancel()
+            self.clear_route()
+            try:
+                path = self.follow(waypoints, goal_yaw)
+            except PlanError as e:
+                self.get_logger().error(f'Can\'t plan a path: {e}. Goal ignored.')
+                self.publish_path([])
+                return
             gx, gy = waypoints[-1]
             goal = PoseStamped()
             goal.header.frame_id = self.frame
@@ -328,7 +510,8 @@ def main(args=None):
             length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
             self.get_logger().info(
                 f'New goal ({gx:.2f}, {gy:.2f}, {math.degrees(gyaw):.0f} deg) via '
-                f'{len(waypoints) - 1} waypoint(s), path {length:.2f} m.')
+                f'{len(waypoints) - 1} waypoint(s), '
+                f'{"A*" if self.path_map else "straight-line"} path {length:.2f} m.')
 
         def make_path_msg(self, pts):
             msg = Path()
@@ -361,6 +544,7 @@ def main(args=None):
                     self.hard_stop()
                     if f.state == 'done':
                         self.get_logger().info('Goal reached.')
+                        self.clear_route()
                 self.prev_state = f.state
                 return
             self.prev_state = f.state

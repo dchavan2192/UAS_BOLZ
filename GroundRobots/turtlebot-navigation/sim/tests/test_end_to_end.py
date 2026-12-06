@@ -1,4 +1,5 @@
-"""End-to-end: fake_kobuki + the real click_to_go.py, send a goal, check it arrives.
+"""End-to-end: fake_kobuki + the real click_to_go.py, send a goal, check it arrives,
+including A* around obstacles and replanning when an obstacle appears mid-drive.
 
 Needs ROS 2 Jazzy (run with ./run.sh --test). Skipped elsewhere.
 """
@@ -95,3 +96,129 @@ def test_click_to_go_reaches_goal(stack):
     finally:
         node.destroy_node()
         rclpy.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# A* around obstacles, and replanning when one appears mid-drive
+# ---------------------------------------------------------------------------
+
+ROBOT_R = 0.177
+
+
+@pytest.fixture
+def stack_world(tmp_path):
+    """Starts fake_kobuki (optionally with a world) + click_to_go; returns a starter."""
+    os.environ.setdefault('ROS_DOMAIN_ID', '42')
+    procs = []
+
+    def start(world_yaml=None):
+        sim_cmd = ['python3', 'sim/fake_kobuki.py']
+        if world_yaml:
+            wf = tmp_path / 'world.yaml'
+            wf.write_text(world_yaml)
+            sim_cmd += ['--ros-args', '-p', f'world:={wf}']
+        procs.append(_spawn(*sim_cmd))
+        procs.append(_spawn('python3', 'scripts/click_to_go.py'))
+
+    yield start
+    logs = ''.join(_stop(p) for p in reversed(procs))
+    print(logs)
+
+
+def _drive(goal_xy, timeout=60.0, on_tick=None):
+    """Sends a goal to click_to_go and runs until the robot is there.
+
+    Returns (reached, truth_trail, n_paths): the true poses seen on
+    /sim/ground_truth, and how many /planned_path messages arrived."""
+    from geometry_msgs.msg import PoseStamped
+    from nav_msgs.msg import Path, OccupancyGrid
+    from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
+
+    rclpy.init()
+    node = rclpy.create_node('e2e_astar_test')
+    truth, paths, state = [], [], {}
+    node.create_subscription(PoseStamped, '/sim/ground_truth',
+                             lambda m: truth.append((m.pose.position.x, m.pose.position.y)), 50)
+    node.create_subscription(Path, '/planned_path', lambda m: paths.append(len(m.poses)), 10)
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                         reliability=ReliabilityPolicy.RELIABLE)
+    node.create_subscription(OccupancyGrid, '/planner_costmap',
+                             lambda m: state.__setitem__('costmap', True), latched)
+    goal_pub = node.create_publisher(PoseStamped, '/goal_pose', 10)
+    try:
+        # Wait until the sim runs and click_to_go has the map (it republishes it
+        # as /planner_costmap once it has built the inflated grid).
+        deadline = time.time() + 30
+        while time.time() < deadline and not (truth and state.get('costmap')
+                                               and goal_pub.get_subscription_count()):
+            rclpy.spin_once(node, timeout_sec=0.1)
+        assert truth, 'no /sim/ground_truth from fake_kobuki'
+        assert state.get('costmap'), 'click_to_go never published /planner_costmap (no map?)'
+
+        goal = PoseStamped()
+        goal.header.frame_id = 'odom'
+        goal.pose.position.x, goal.pose.position.y = goal_xy
+        goal.pose.orientation.w = 1.0
+        deadline = time.time() + timeout
+        next_send = 0.0
+        while time.time() < deadline:
+            if not paths and time.time() > next_send:
+                goal_pub.publish(goal)
+                next_send = time.time() + 2.0
+            rclpy.spin_once(node, timeout_sec=0.05)
+            if on_tick:
+                on_tick(node, truth[-1])
+            x, y = truth[-1]
+            if math.hypot(x - goal_xy[0], y - goal_xy[1]) < 0.1:
+                # Let it settle (final yaw alignment) before reporting.
+                end = time.time() + 1.0
+                while time.time() < end:
+                    rclpy.spin_once(node, timeout_sec=0.05)
+                return True, truth, len(paths)
+        return False, truth, len(paths)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+def _min_gap(trail, ox, oy, r):
+    return min(math.hypot(x - ox, y - oy) - r - ROBOT_R for x, y in trail)
+
+
+def test_astar_drives_around_obstacle(stack_world):
+    # A chair leg right on the straight line to the goal, and a wall behind it.
+    stack_world("""
+obstacles:
+  - {type: circle, x: 1.2, y: 0.0, r: 0.15}
+  - {type: box, x: 1.2, y: 1.0, w: 0.4, h: 0.4}
+""")
+    reached, trail, _ = _drive((2.4, 0.0))
+    assert reached, f'robot ended at {trail[-1]}'
+    gap = _min_gap(trail, 1.2, 0.0, 0.15)
+    assert gap > 0.0, f'robot touched the obstacle (gap {gap:.3f} m)'
+
+
+def test_replans_when_obstacle_appears(stack_world):
+    from geometry_msgs.msg import PointStamped
+
+    stack_world()
+    obstacle = (1.6, 0.0)
+    sent = {}
+
+    def drop_obstacle(node, pose):
+        # Once the robot is under way on its straight path, drop an object in front.
+        if 'pub' not in sent:
+            sent['pub'] = node.create_publisher(PointStamped, '/sim/add_obstacle', 10)
+        if pose[0] > 0.5 and not sent.get('done'):
+            p = PointStamped()
+            p.header.frame_id = 'odom'
+            p.point.x, p.point.y = obstacle
+            sent['pub'].publish(p)
+            sent['done'] = True
+
+    reached, trail, n_paths = _drive((2.8, 0.0), on_tick=drop_obstacle)
+    assert sent.get('done'), 'robot never started moving'
+    assert reached, f'robot ended at {trail[-1]}'
+    assert n_paths >= 2, 'planner never replanned'
+    gap = _min_gap(trail, obstacle[0], obstacle[1], 0.15)
+    assert gap > 0.0, f'robot touched the new obstacle (gap {gap:.3f} m)'

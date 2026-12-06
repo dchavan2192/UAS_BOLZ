@@ -1,15 +1,26 @@
 # Click-to-go in Foxglove
 
 Click a spot in Foxglove's 3D panel, and the Kobuki plans a path there, shows it, and drives it.
-Uses wheel odometry only (`/odom`), so no Marvelmind, IMU, map or Nav2 is needed.
+Uses wheel odometry only (`/odom`), so no Marvelmind, IMU or Nav2 is needed. If a map is
+published on `/map`, it plans around obstacles with A*; without one it drives straight lines.
 
-Script: [`scripts/click_to_go.py`](scripts/click_to_go.py). It is a single Python file, so you
+Script: [`scripts/click_to_go.py`](scripts/click_to_go.py), with the A* planner in
+[`scripts/grid_planner.py`](scripts/grid_planner.py) next to it. Plain Python files, so you
 don't need a colcon build.
 
 ## What it does
 
-- **Plan:** a straight line from the robot to the goal, sampled every 5 cm. With waypoints it
-  goes robot → waypoint 1 → … → goal. There's no map yet, so it doesn't avoid obstacles.
+- **Plan:** with a map on `/map` (`nav_msgs/OccupancyGrid`), A* on the grid. Obstacles are
+  inflated by `inflation_radius` (Kobuki radius 0.177 m + margin), and cells near obstacles
+  cost extra, so the path keeps away from walls when there's room. The jagged grid path is
+  then straightened where that doesn't bring it closer to anything. Without a map, it's a
+  straight line, as before. Either way it's sampled every 5 cm, and with waypoints it goes
+  robot → waypoint 1 → … → goal. A goal inside an obstacle is moved to the nearest free spot
+  within 0.3 m, or rejected.
+- **Replan:** every time the map changes, and twice a second, it checks the part of the path
+  still ahead. If something now blocks it, it plans again from where the robot is, without
+  stopping. If there's no way through, it stops and keeps retrying for 15 s
+  (`blocked_timeout`), in case the object moves away.
 - **Follow:** pure pursuit on `/odom`, sending `Twist` to `/commands/velocity`. Default limits
   are 0.20 m/s and 0.8 rad/s, with gentle acceleration. It turns in place first if the goal is
   behind it, and at the end it turns to face the arrow you dragged.
@@ -28,6 +39,8 @@ don't need a colcon build.
 | `/planned_path` | `nav_msgs/Path` | out: the planned route |
 | `/planned_goal` | `geometry_msgs/PoseStamped` | out: the goal arrow |
 | `/robot_trail` | `nav_msgs/Path` | out: where the robot actually drove |
+| `/map` | `nav_msgs/OccupancyGrid` | in (optional): obstacles. The simulator publishes it; later a lidar map |
+| `/planner_costmap` | `nav_msgs/OccupancyGrid` | out: the map as the planner sees it, inflated |
 
 ## Run it
 
@@ -134,6 +147,13 @@ python3 click_to_go.py --ros-args -p max_linear:=0.15 -p lookahead:=0.4
 | `max_goal_distance` | 6.0 | m. Goals farther than this are ignored |
 | `odom_topic` | `/odom` | use `/marvelmind_odom` once fusion is running |
 | `cmd_topic` | `/commands/velocity` | |
+| `use_map` | true | false = always straight lines |
+| `map_topic` | `/map` | any `OccupancyGrid` (lidar SLAM, map_server, the sim) |
+| `inflation_radius` | 0.22 | m. The path's centre line never comes closer than this to an obstacle |
+| `cost_radius` / `cost_weight` | 0.5 / 3.0 | within `cost_radius`, steps cost up to 1 + `cost_weight` times more |
+| `unknown_is_free` | true | how to treat unknown (-1) cells in a lidar map |
+| `goal_snap_distance` | 0.3 | m. How far a goal inside an obstacle may be moved |
+| `blocked_timeout` | 15 | s. How long to keep retrying when there's no way through |
 
 ## Notes and limits
 
@@ -141,7 +161,15 @@ python3 click_to_go.py --ros-args -p max_linear:=0.15 -p lookahead:=0.4
   the driver started. Over a few metres and turns, the position will drift by several cm or more.
   For accurate positions, switch to Marvelmind fusion later (`-p odom_topic:=/marvelmind_odom`
   and Display frame `map`).
-- **No obstacle avoidance.** It drives a straight line, so keep the path clear. The Kobuki's
-  bumper still stops the motors on contact.
+- **Obstacle avoidance needs a map.** On the real robot there's no `/map` yet, so it still
+  drives straight lines there; keep the path clear. The Kobuki's bumper still stops the motors
+  on contact. When the RPLIDAR C1 arrives, anything that publishes `/map` (e.g. slam_toolbox)
+  plugs straight in. If that map is in a `map` frame, a TF `map → odom` is needed, which SLAM
+  provides. Try it all in the simulator now: [sim/README.md](sim/README.md).
+  If you run Nav2's `map_server` (the old Marvelmind map in `nav2_config/`) at the same time,
+  `click_to_go` would use that map too; pass `-p use_map:=false` to stop it.
+- A* runs in plain Python: about 0.1 s for a 20 × 20 m map at 5 cm on a laptop, a few times
+  slower on the Pi. Fine for clicking goals; a big lidar map updated many times a second
+  would want a coarser resolution.
 - If you click with a Display frame other than `odom`, the node tries to convert the goal
   through TF. If it can't, it logs an error asking you to set the Display frame to `odom`.

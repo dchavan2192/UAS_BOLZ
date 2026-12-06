@@ -251,6 +251,9 @@ def main(args=None):
             self.grid_frame = None
             self.goals = []           # remaining (x, y) goals of the active route, odom frame
             self.goal_yaw = None
+            self.plan_tf = None       # map -> odom used for the active plan
+            self.goals_map = []       # remaining goals in the map frame
+            self.goal_yaw_map = None
             self.goal_ends = []       # path index where each goal's segment ends
             self.path_map = []        # active path in the map frame (for blocked checks)
             self.path_baseline = []   # its clearance when planned
@@ -276,7 +279,7 @@ def main(args=None):
             self.create_subscription(Empty, '/cancel_goal', self.on_cancel, 10)
             self.create_timer(1.0 / self.rate_hz, self.control_loop)
             self.create_timer(0.5, self.publish_trail)
-            self.create_timer(0.5, self.check_path)
+            self.create_timer(0.25, self.check_path)
 
             self.get_logger().info(
                 f'click_to_go ready. odom={self.odom_topic} cmd={self.cmd_topic} '
@@ -398,7 +401,7 @@ def main(args=None):
                 'Publish a pose to set the final goal and go.')
             # Preview the queued route without moving.
             try:
-                preview, _, _, _ = self.plan(self.waypoints)
+                preview, _, _, _, _ = self.plan(self.waypoints)
             except PlanError as e:
                 self.get_logger().warn(f'Can\'t plan to that waypoint yet: {e}')
                 return
@@ -415,8 +418,9 @@ def main(args=None):
         def plan(self, goals):
             """Plans from the robot through goals (odom frame).
 
-            Returns (path_odom, ends, path_map, baseline). Uses A* when there is a
-            map, straight lines otherwise. Raises PlanError if A* finds no way."""
+            Returns (path_odom, ends, path_map, baseline, tf). Uses A* when there is
+            a map, straight lines otherwise (then path_map is empty and tf None).
+            Raises PlanError if A* finds no way."""
             start = self.pose[:2]
             tf = self.odom_to_map_tf() if self.grid is not None else None
             if tf is None:
@@ -425,7 +429,7 @@ def main(args=None):
                 for a, b in zip([start] + goals[:-1], goals):
                     n += max(1, int(math.ceil(math.hypot(b[0] - a[0], b[1] - a[1]) / 0.05)))
                     ends.append(n)
-                return path, ends, [], []
+                return path, ends, [], [], None
             m_start = apply_tf2d(tf, *start)
             m_goals = [apply_tf2d(tf, *g) for g in goals]
             path_map, ends = plan_route(self.grid, m_start, m_goals, spacing=0.05,
@@ -433,28 +437,65 @@ def main(args=None):
                                         snap_distance=self.goal_snap)
             inv = invert_tf2d(tf)
             path = [apply_tf2d(inv, *pt) for pt in path_map]
-            return path, ends, path_map, path_clearance(self.grid, path_map)
+            return path, ends, path_map, path_clearance(self.grid, path_map), tf
 
         def clear_route(self):
             self.goals, self.goal_ends = [], []
             self.path_map, self.path_baseline = [], []
+            self.plan_tf, self.goals_map, self.goal_yaw_map = None, [], None
             self.blocked_since = None
 
         def follow(self, goals, goal_yaw):
             """Plans and starts following. Returns the path, or raises PlanError."""
-            path, ends, path_map, baseline = self.plan(goals)
+            path, ends, path_map, baseline, tf = self.plan(goals)
             self.goals, self.goal_yaw, self.goal_ends = list(goals), goal_yaw, ends
             self.path_map, self.path_baseline = path_map, baseline
+            # Keep the route in the map frame too, so it can follow localisation
+            # corrections (see sync_to_map).
+            self.plan_tf = tf
+            self.goals_map = [apply_tf2d(tf, *g) for g in goals] if tf else []
+            self.goal_yaw_map = (wrap_angle(goal_yaw + tf[2])
+                                 if tf and goal_yaw is not None else None)
             self.blocked_since = None
             self.follower.set_path(path, goal_yaw)
-            self.publish_path(path)
+            if path_map:
+                self.publish_path(path_map, self.grid_frame)
+            else:
+                self.publish_path(path)
             return path
+
+        def sync_to_map(self):
+            """When a localiser (lidar SLAM, ...) corrects map -> odom, the route,
+            which is fixed in the map, moves in the odom frame the follower drives
+            in. Re-express the path and goals in odom so the robot ends up at the
+            right place in the room, not where odometry alone thinks it is."""
+            if not self.path_map or self.plan_tf is None or self.grid_frame == self.frame:
+                return
+            try:
+                t = self.tf_buffer.lookup_transform(self.grid_frame, self.frame, Time())
+            except Exception:  # noqa: BLE001
+                return
+            tr, rq = t.transform.translation, t.transform.rotation
+            tf = (tr.x, tr.y, yaw_from_quat(rq.x, rq.y, rq.z, rq.w))
+            old = self.plan_tf
+            if (math.hypot(tf[0] - old[0], tf[1] - old[1]) < 0.01 and
+                    abs(wrap_angle(tf[2] - old[2])) < 0.005):
+                return
+            inv = invert_tf2d(tf)
+            f = self.follower
+            f.path = [apply_tf2d(inv, *p) for p in self.path_map]
+            self.goals = [apply_tf2d(inv, *g) for g in self.goals_map]
+            if self.goal_yaw_map is not None:
+                self.goal_yaw = wrap_angle(self.goal_yaw_map - tf[2])
+                f.goal_yaw = self.goal_yaw
+            self.plan_tf = tf
 
         def check_path(self):
             """Replans if the map changed and the rest of the path is now blocked,
             and retries a route that had no way through."""
             if self.grid is None or not self.goals or self.pose is None:
                 return
+            self.sync_to_map()
             f = self.follower
             if self.blocked_since is None:
                 if f.state != 'follow' or not self.path_map:
@@ -463,10 +504,12 @@ def main(args=None):
                 while len(self.goal_ends) > 1 and f.idx >= self.goal_ends[0]:
                     self.goals.pop(0)
                     self.goal_ends.pop(0)
+                    if self.goals_map:
+                        self.goals_map.pop(0)
                 i = first_blocked_index(self.grid, self.path_map, f.idx, self.path_baseline)
                 if i is None:
                     return
-                bx, by = f.path[i]
+                bx, by = self.path_map[i]
                 self.get_logger().warn(
                     f'Path is blocked near ({bx:.2f}, {by:.2f}), replanning.')
             try:
@@ -498,24 +541,29 @@ def main(args=None):
                 self.get_logger().error(f'Can\'t plan a path: {e}. Goal ignored.')
                 self.publish_path([])
                 return
-            gx, gy = waypoints[-1]
+            # Show and log the goal in the map frame when there is one, else odom.
+            if self.goals_map:
+                (gx, gy), gframe = self.goals_map[-1], self.grid_frame
+                gyaw = self.goal_yaw_map if self.goal_yaw_map is not None else 0.0
+            else:
+                (gx, gy), gframe = waypoints[-1], self.frame
+                gyaw = goal_yaw if goal_yaw is not None else 0.0
             goal = PoseStamped()
-            goal.header.frame_id = self.frame
+            goal.header.frame_id = gframe
             goal.header.stamp = self.get_clock().now().to_msg()
             goal.pose.position.x, goal.pose.position.y = gx, gy
-            gyaw = goal_yaw if goal_yaw is not None else 0.0
             goal.pose.orientation.z = math.sin(gyaw / 2.0)
             goal.pose.orientation.w = math.cos(gyaw / 2.0)
             self.goal_pub.publish(goal)
             length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
             self.get_logger().info(
-                f'New goal ({gx:.2f}, {gy:.2f}, {math.degrees(gyaw):.0f} deg) via '
+                f'New goal ({gx:.2f}, {gy:.2f}, {math.degrees(gyaw):.0f} deg in {gframe}) via '
                 f'{len(waypoints) - 1} waypoint(s), '
                 f'{"A*" if self.path_map else "straight-line"} path {length:.2f} m.')
 
-        def make_path_msg(self, pts):
+        def make_path_msg(self, pts, frame=None):
             msg = Path()
-            msg.header.frame_id = self.frame
+            msg.header.frame_id = frame or self.frame
             msg.header.stamp = self.get_clock().now().to_msg()
             for x, y in pts:
                 ps = PoseStamped()
@@ -525,8 +573,8 @@ def main(args=None):
                 msg.poses.append(ps)
             return msg
 
-        def publish_path(self, pts):
-            self.path_pub.publish(self.make_path_msg(pts))
+        def publish_path(self, pts, frame=None):
+            self.path_pub.publish(self.make_path_msg(pts, frame))
 
         def publish_trail(self):
             if self.trail:

@@ -62,12 +62,51 @@ around it. Remove the added ones with
 | `./run.sh --args "-p noise_linear:=0.03 -p noise_angular:=0.05"` | any fake_kobuki parameter |
 | `./run.sh --shell` | second terminal into the running sim (`ros2 topic echo /odom`, run your node, …) |
 | `./run.sh --test` | unit tests + end-to-end tests: drive to a goal, around an obstacle, and replan around one dropped mid-drive |
+| `./run.sh --world worlds/lab.yaml --slam` | map the room with lidar SLAM (see below) |
+| `./run.sh --save-map NAME` | (second terminal) save the SLAM map to `maps/NAME` |
+| `./run.sh --world worlds/lab.yaml --localize NAME --start "x y yaw"` | localise on a saved map, robot put down at x y yaw |
 | `./run.sh --rebuild` | rebuild the image (after editing the Dockerfile) |
 
 The whole `turtlebot-navigation` folder is mounted into the container at `/nav`, so edits
 you make on the Mac are live. Restart `./run.sh` (or the node inside `--shell`) to pick them up.
 To run your own node: start `./run.sh --no-planner`, then in another terminal
 `./run.sh --shell` and `python3 scripts/your_node.py`.
+
+## Lidar mapping and localisation (SLAM)
+
+This is the setup the RPLIDAR C1 will use: [slam_toolbox](https://github.com/SteveMacenski/slam_toolbox)
+builds the map from the lidar, then later recognises where the robot is on that map, wherever you
+put it down. In the sim the lidar is the fake `/scan`. Settings: [slam/](slam/).
+
+**1. Make a map.**
+```bash
+./run.sh --world worlds/lab.yaml --slam
+```
+slam_toolbox publishes `/map` (frame `map`) and the `map → odom` correction. In Foxglove set
+**Display frame = `map`** and turn on `/map`, `/scan` and `/sim/obstacles`. Drive around by
+clicking goals (click_to_go plans on the map as it grows). The empty lab is seen in one go;
+a room with furniture needs a lap. Then, from a second terminal:
+```bash
+./run.sh --save-map lab          # writes sim/maps/lab.posegraph + lab.data
+```
+
+**2. Localise on it, starting anywhere.**
+```bash
+./run.sh --world worlds/lab.yaml --localize lab --start "3 1 1.57"
+```
+`--start "x y yaw"` puts the sim robot down somewhere other than where the map was started (here
+x 3 m, y 1 m, facing +y). The localiser assumes the map origin until told otherwise, so in
+Foxglove's 3D panel use **Publish → 2D pose estimate** (topic `/initialpose`): click roughly
+where the robot is and drag its heading. Within a second the robot (`/sim/robot`, drawn where
+the localiser thinks it is) snaps onto the red obstacles (drawn where things really are).
+Then click goals as usual; they are in the `map` frame, and as the localiser corrects odometry
+drift, click_to_go shifts the route so the robot ends up at the right spot in the room. Try it
+with drift: add `--args "-p noise_linear:=0.05 -p noise_angular:=0.1"`.
+
+Why a rough guess is needed: an empty rectangle looks the same rotated by 180°, so from a cold
+start the scan alone can't tell which way round the robot is. Furniture fixes that.
+
+Saved maps aren't committed (they're several MB); see `maps/.gitignore`.
 
 ## fake_kobuki parameters
 
@@ -86,6 +125,8 @@ To run your own node: start `./run.sh --no-planner`, then in another terminal
 | `map_resolution` / `map_margin` | 0.05 / 1.0 m | map cell size; extra space around the obstacles (the map always covers ±6 m around the start) |
 | `map_frame` | `odom` | frame of `/map` |
 | `added_obstacle_radius` | 0.15 m | size of obstacles dropped with `/sim/add_obstacle` |
+| `start_x`, `start_y`, `start_yaw` | 0, 0, 0 | where the robot starts in the world (odom still starts at 0) |
+| `world_frame` | `odom` | frame for obstacles, ground truth and the sim's map; `map` in SLAM modes |
 
 Extra topics: `/sim/ground_truth` (PoseStamped, where the robot really is, which differs from
 `/odom` when noise is on), `/sim/robot` (robot disc marker), `/sim/obstacles` (MarkerArray),
@@ -110,6 +151,8 @@ Extra topics: `/sim/ground_truth` (PoseStamped, where the robot really is, which
 | `fake_kobuki.py` | the simulator node (kinematics and geometry are plain Python at the top, ROS at the bottom) |
 | `run.sh` | the one command, run on the Mac |
 | `start.sh` | what runs inside the container |
-| `Dockerfile` | `ros:jazzy-ros-base` + `foxglove_bridge` |
+| `Dockerfile` | `ros:jazzy-ros-base` + `foxglove_bridge` + `slam_toolbox` |
+| `slam/` | slam_toolbox settings for mapping and localisation |
+| `maps/` | saved SLAM maps (not committed) |
 | `worlds/` | obstacle files |
-| `tests/` | pytest: kinematics/geometry, A* (`test_grid_planner.py`), and fake_kobuki + click_to_go end to end |
+| `tests/` | pytest: kinematics/geometry, A* (`test_grid_planner.py`), fake_kobuki + click_to_go end to end, and SLAM map → localise → drive (`test_slam.py`) |

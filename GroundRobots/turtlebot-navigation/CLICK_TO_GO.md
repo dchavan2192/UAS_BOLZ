@@ -180,6 +180,10 @@ python3 click_to_go.py --ros-args -p max_linear:=0.15 -p lookahead:=0.4
 
 ## Notes and limits
 
+- **Localisation.** With a localiser publishing `map → odom` (slam_toolbox with the lidar;
+  try it in the sim, [sim/README.md](sim/README.md#lidar-mapping-and-localisation-slam)),
+  set Foxglove's Display frame to `map`. Goals are then in the map, and click_to_go shifts
+  the route as the localiser corrects odometry drift.
 - **Wheel odometry drifts.** `odom` starts at (0, 0) facing +x wherever the Kobuki was when
   the driver started. Over a few metres and turns, the position will drift by several cm or more.
   For accurate positions, switch to Marvelmind fusion later (`-p odom_topic:=/marvelmind_odom`

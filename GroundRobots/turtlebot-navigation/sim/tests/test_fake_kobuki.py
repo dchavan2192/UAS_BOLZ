@@ -109,3 +109,10 @@ def test_load_example_world():
     obs = load_world(path)
     assert len(obs) == 6
     assert not collides(0.0, 0.0, 0.177, obs)  # robot starts in free space
+
+
+def test_load_lab_world():
+    path = os.path.join(os.path.dirname(__file__), '..', 'worlds', 'lab.yaml')
+    obs = load_world(path)
+    assert len(obs) >= 4
+    assert not collides(0.0, 0.0, 0.177, obs)  # robot starts in free space

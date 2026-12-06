@@ -41,8 +41,11 @@ Run (inside the sim container, or anywhere with ROS 2 Jazzy):
 """
 
 import math
+import os
 import random
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
 
 # ---------------------------------------------------------------------------
 # Pure kinematics / geometry (no ROS imports, so it can be unit-tested anywhere)
@@ -323,7 +326,8 @@ def main(args=None):
 
             self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
             self.truth_pub = self.create_publisher(PoseStamped, '/sim/ground_truth', 10)
-            self.marker_pub = self.create_publisher(Marker, '/sim/robot', 10)
+            # TurtleBot 2 look-alike (scripts/robot_model.py), attached to base_footprint.
+            self.marker_pub = self.create_publisher(MarkerArray, '/sim/robot', 10)
             self.obstacle_pub = self.create_publisher(MarkerArray, '/sim/obstacles', 10)
             self.scan_pub = self.create_publisher(LaserScan, 'scan', 10) if self.enable_scan else None
             self.tf_pub = tf2_ros.TransformBroadcaster(self) if self.publish_tf else None
@@ -442,16 +446,8 @@ def main(args=None):
             self.truth_pub.publish(gt)
 
         def publish_markers(self, clear=False):
-            m = Marker()
-            m.header.frame_id = self.base_frame
-            m.ns, m.id, m.type, m.action = 'robot', 0, Marker.CYLINDER, Marker.ADD
-            m.frame_locked = True
-            m.pose.position.z = 0.05
-            m.pose.orientation.w = 1.0
-            m.scale.x = m.scale.y = 2 * KOBUKI_RADIUS
-            m.scale.z = 0.1
-            m.color.r, m.color.g, m.color.b, m.color.a = 0.2, 0.2, 0.2, 0.8
-            self.marker_pub.publish(m)
+            from robot_model import to_markers
+            self.marker_pub.publish(MarkerArray(markers=to_markers(self.base_frame)))
 
             arr = MarkerArray()
             if clear:

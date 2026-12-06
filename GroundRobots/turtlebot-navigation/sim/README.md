@@ -22,7 +22,7 @@ The first run builds the image (a few minutes). Then it starts the fake Kobuki,
 In Foxglove desktop: **Open connection → Foxglove WebSocket → `ws://localhost:8765`**, and set
 up the 3D panel exactly as in [CLICK_TO_GO.md](../CLICK_TO_GO.md) (Display frame `odom`,
 Follow mode Off, turn on `/tf`, `/planned_path`, `/planned_goal`, `/robot_trail`).
-Also turn on `/sim/robot` to see the robot as a disc. Then publish a pose and it drives there.
+Also turn on `/sim/robot` to see the robot (a TurtleBot 2 look-alike: Kobuki, plates, Kinect at the front). Then publish a pose and it drives there.
 
 ## Obstacles, A* and replanning
 
@@ -99,7 +99,7 @@ lap of the room until the walls are black and the floor white. Then, from a seco
 `--start "x y yaw"` puts the sim robot down somewhere other than where the map was started (here
 x 3 m, y 1 m, facing +y). The localiser assumes the map origin until told otherwise, so in
 Foxglove's 3D panel use **Publish → 2D pose estimate** (topic `/initialpose`): click roughly
-where the robot is and drag its heading. Within a second the robot (`/sim/robot`, drawn where
+where the robot is and drag its heading. Within a second the robot model (`/sim/robot`, drawn where
 the localiser thinks it is) snaps onto the red obstacles (drawn where things really are).
 Then click goals as usual; they are in the `map` frame, and as the localiser corrects odometry
 drift, click_to_go shifts the route so the robot ends up at the right spot in the room. Try it
@@ -131,7 +131,7 @@ Saved maps aren't committed (they're several MB); see `maps/.gitignore`.
 | `world_frame` | `odom` | frame for obstacles, ground truth and the sim's map; `map` in SLAM modes |
 
 Extra topics: `/sim/ground_truth` (PoseStamped, where the robot really is, which differs from
-`/odom` when noise is on), `/sim/robot` (robot disc marker), `/sim/obstacles` (MarkerArray),
+`/odom` when noise is on), `/sim/robot` (TurtleBot 2 model, MarkerArray, from `scripts/robot_model.py`), `/sim/obstacles` (MarkerArray),
 `/map` (OccupancyGrid). Inputs: `/sim/add_obstacle` (PointStamped), `/sim/clear_obstacles` (Empty).
 
 ## What's simulated and what isn't

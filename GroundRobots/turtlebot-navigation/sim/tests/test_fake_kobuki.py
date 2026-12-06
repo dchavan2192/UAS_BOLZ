@@ -116,3 +116,15 @@ def test_load_lab_world():
     obs = load_world(path)
     assert len(obs) >= 4
     assert not collides(0.0, 0.0, 0.177, obs)  # robot starts in free space
+
+
+def test_robot_model_fits_the_kobuki():
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'scripts'))
+    from robot_model import turtlebot2_parts
+    parts = turtlebot2_parts()
+    for p in parts:
+        r = math.hypot(abs(p['x']) + p['sx'] / 2, abs(p['y']) + p['sy'] / 2) if p['type'] == 'box' \
+            else math.hypot(p['x'], p['y']) + p['sx'] / 2
+        assert r <= 0.19, p          # nothing sticks out past the bumper
+        assert p['z'] - p['sz'] / 2 >= 0.0
+    assert max(p['z'] + p['sz'] / 2 for p in parts) < 0.45

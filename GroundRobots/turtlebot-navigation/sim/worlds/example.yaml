@@ -1,0 +1,15 @@
+# Example world for fake_kobuki.py. Coordinates are metres in the odom frame
+# (the robot starts at 0,0 facing +x).
+#
+#   circle: x, y = centre, r = radius
+#   box:    x, y = centre, w = size along x, h = size along y (axis-aligned)
+#
+# Run with:  ./run.sh --world worlds/example.yaml --scan
+obstacles:
+  - {type: circle, x: 1.5, y: 0.0, r: 0.15}     # a chair leg in front of the robot
+  - {type: box,    x: 2.5, y: 1.2, w: 0.6, h: 0.4}
+  # walls of a 6 x 4 m room
+  - {type: box, x: 2.0,  y: 2.0,  w: 6.0, h: 0.05}
+  - {type: box, x: 2.0,  y: -2.0, w: 6.0, h: 0.05}
+  - {type: box, x: -1.0, y: 0.0,  w: 0.05, h: 4.0}
+  - {type: box, x: 5.0,  y: 0.0,  w: 0.05, h: 4.0}

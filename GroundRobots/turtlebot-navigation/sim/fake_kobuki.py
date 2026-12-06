@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""
+fake_kobuki.py - a stand-in for kobuki_node so navigation code can be developed
+without the robot.
+
+Same interface as the real driver:
+
+  in:   /commands/velocity   geometry_msgs/Twist
+  out:  /odom                nav_msgs/Odometry   (frame odom, child base_footprint)
+        /tf                  odom -> base_footprint
+
+It integrates unicycle kinematics at 50 Hz, clamps commands to the Kobuki's
+limits, and stops if no command arrives for cmd_timeout seconds (like the real
+base). Optional extras, all off by default:
+
+  - accel limits (max_linear_accel, max_angular_accel)
+  - odometry noise (noise_linear, noise_angular): the published /odom drifts
+    away from the true pose, like real wheel odometry. The true pose is
+    published on /sim/ground_truth so you can compare.
+  - a world file with obstacles (world:=path/to/world.yaml). Obstacles are
+    drawn on /sim/obstacles, the robot stops on contact (like the bumper),
+    and with enable_scan:=true a fake 2D lidar is published on /scan.
+
+Run (inside the sim container, or anywhere with ROS 2 Jazzy):
+  python3 fake_kobuki.py
+  python3 fake_kobuki.py --ros-args -p world:=worlds/example.yaml -p enable_scan:=true
+"""
+
+import math
+import random
+import sys
+
+# ---------------------------------------------------------------------------
+# Pure kinematics / geometry (no ROS imports, so it can be unit-tested anywhere)
+# ---------------------------------------------------------------------------
+
+# Kobuki base limits (from the Kobuki user guide / kobuki_node defaults).
+KOBUKI_MAX_LINEAR = 0.7          # m/s
+KOBUKI_MAX_ANGULAR = math.pi     # rad/s (180 deg/s)
+KOBUKI_RADIUS = 0.177            # m, footprint radius
+
+
+def wrap_angle(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def rate_limit(current, target, max_step):
+    if max_step is None or max_step <= 0:
+        return target
+    return clamp(target, current - max_step, current + max_step)
+
+
+def unicycle_step(x, y, yaw, v, w, dt):
+    """Exact integration of a unicycle for constant (v, w) over dt."""
+    if abs(w) < 1e-9:
+        return x + v * math.cos(yaw) * dt, y + v * math.sin(yaw) * dt, yaw
+    new_yaw = yaw + w * dt
+    r = v / w
+    return (x + r * (math.sin(new_yaw) - math.sin(yaw)),
+            y - r * (math.cos(new_yaw) - math.cos(yaw)),
+            wrap_angle(new_yaw))
+
+
+def quat_from_yaw(yaw):
+    """Returns (x, y, z, w)."""
+    return 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+
+
+# ----- obstacles (hook for A* / lidar work) -----
+# An obstacle is a dict: {'type': 'circle', 'x', 'y', 'r'}
+#                    or  {'type': 'box', 'x', 'y', 'w', 'h'}   (axis-aligned, centre + size)
+
+
+def collides(x, y, radius, obstacles):
+    for o in obstacles:
+        if o['type'] == 'circle':
+            if math.hypot(x - o['x'], y - o['y']) < radius + o['r']:
+                return True
+        elif o['type'] == 'box':
+            dx = max(abs(x - o['x']) - o['w'] / 2.0, 0.0)
+            dy = max(abs(y - o['y']) - o['h'] / 2.0, 0.0)
+            if math.hypot(dx, dy) < radius:
+                return True
+    return False
+
+
+def ray_distance(ox, oy, angle, obstacles, max_range):
+    """Distance from (ox, oy) along `angle` to the nearest obstacle, or inf."""
+    dx, dy = math.cos(angle), math.sin(angle)
+    best = math.inf
+    for o in obstacles:
+        if o['type'] == 'circle':
+            fx, fy = ox - o['x'], oy - o['y']
+            b = fx * dx + fy * dy
+            c = fx * fx + fy * fy - o['r'] ** 2
+            disc = b * b - c
+            if disc >= 0:
+                s = math.sqrt(disc)
+                for t in (-b - s, -b + s):
+                    if t >= 0:
+                        best = min(best, t)
+                        break
+        elif o['type'] == 'box':
+            # Slab method.
+            tmin, tmax = -math.inf, math.inf
+            hit = True
+            for p, d, lo, hi in ((ox, dx, o['x'] - o['w'] / 2, o['x'] + o['w'] / 2),
+                                 (oy, dy, o['y'] - o['h'] / 2, o['y'] + o['h'] / 2)):
+                if abs(d) < 1e-12:
+                    if p < lo or p > hi:
+                        hit = False
+                        break
+                else:
+                    t1, t2 = (lo - p) / d, (hi - p) / d
+                    tmin, tmax = max(tmin, min(t1, t2)), min(tmax, max(t1, t2))
+            if hit and tmax >= max(tmin, 0.0):
+                best = min(best, max(tmin, 0.0))
+    return best if best <= max_range else math.inf
+
+
+def load_world(path):
+    """Loads obstacles from a YAML world file (see worlds/example.yaml)."""
+    if not path:
+        return []
+    import yaml
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+    obstacles = []
+    for o in data.get('obstacles', []) or []:
+        t = o.get('type', 'circle')
+        if t == 'circle':
+            obstacles.append({'type': 'circle', 'x': float(o['x']), 'y': float(o['y']),
+                              'r': float(o['r'])})
+        elif t == 'box':
+            obstacles.append({'type': 'box', 'x': float(o['x']), 'y': float(o['y']),
+                              'w': float(o['w']), 'h': float(o['h'])})
+        else:
+            raise ValueError(f'Unknown obstacle type {t!r} in {path}')
+    return obstacles
+
+
+class SimBase:
+    """Simulated Kobuki state: true pose, noisy odometry pose, current velocity."""
+
+    def __init__(self, max_linear=KOBUKI_MAX_LINEAR, max_angular=KOBUKI_MAX_ANGULAR,
+                 max_linear_accel=0.0, max_angular_accel=0.0, cmd_timeout=0.6,
+                 noise_linear=0.0, noise_angular=0.0, radius=KOBUKI_RADIUS,
+                 obstacles=None, rng=None):
+        self.max_linear = max_linear
+        self.max_angular = max_angular
+        self.max_linear_accel = max_linear_accel
+        self.max_angular_accel = max_angular_accel
+        self.cmd_timeout = cmd_timeout
+        self.noise_linear = noise_linear      # fractional std dev on measured v
+        self.noise_angular = noise_angular    # fractional std dev on measured w
+        self.radius = radius
+        self.obstacles = obstacles or []
+        self.rng = rng or random.Random()
+        # The robot starts at the world origin facing +x, and odom starts there too
+        # (like the real driver). World coordinates == odom coordinates until noise
+        # makes odom drift.
+        self.true_pose = (0.0, 0.0, 0.0)
+        self.odom_pose = (0.0, 0.0, 0.0)
+        self.v = 0.0
+        self.w = 0.0
+        self.odom_v = 0.0
+        self.odom_w = 0.0
+        self.cmd = (0.0, 0.0)
+        self.cmd_age = math.inf
+        self.bumped = False
+
+    def set_cmd(self, v, w):
+        self.cmd = (clamp(v, -self.max_linear, self.max_linear),
+                    clamp(w, -self.max_angular, self.max_angular))
+        self.cmd_age = 0.0
+
+    def step(self, dt):
+        self.cmd_age += dt
+        tv, tw = self.cmd if self.cmd_age <= self.cmd_timeout else (0.0, 0.0)
+        self.v = rate_limit(self.v, tv, self.max_linear_accel * dt)
+        self.w = rate_limit(self.w, tw, self.max_angular_accel * dt)
+
+        x, y, yaw = self.true_pose
+        nx, ny, nyaw = unicycle_step(x, y, yaw, self.v, self.w, dt)
+        if self.obstacles and collides(nx, ny, self.radius, self.obstacles):
+            # Like the bumper: stop translating, still allow turning on the spot.
+            nx, ny = x, y
+            self.v = 0.0
+            self.bumped = True
+        else:
+            self.bumped = False
+        self.true_pose = (nx, ny, nyaw)
+
+        # Odometry sees the actual motion, corrupted by noise. Position in the odom
+        # frame is relative to where the robot started, as on the real driver.
+        mv = self.v * (1.0 + self.rng.gauss(0.0, self.noise_linear)) if self.noise_linear else self.v
+        mw = self.w * (1.0 + self.rng.gauss(0.0, self.noise_angular)) if self.noise_angular else self.w
+        self.odom_v, self.odom_w = mv, mw
+        self.odom_pose = unicycle_step(*self.odom_pose, mv, mw, dt)
+
+
+# ---------------------------------------------------------------------------
+# ROS 2 node
+# ---------------------------------------------------------------------------
+
+
+def main(args=None):
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.executors import ExternalShutdownException
+    from geometry_msgs.msg import Twist, TransformStamped, PoseStamped
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import LaserScan
+    from visualization_msgs.msg import Marker, MarkerArray
+    import tf2_ros
+
+    class FakeKobuki(Node):
+        def __init__(self):
+            super().__init__('fake_kobuki')
+            p = self.declare_parameter
+            self.odom_frame = p('odom_frame', 'odom').value
+            self.base_frame = p('base_frame', 'base_footprint').value
+            self.rate_hz = float(p('rate_hz', 50.0).value)
+            self.publish_tf = bool(p('publish_tf', True).value)
+            world = p('world', '').value
+            self.enable_scan = bool(p('enable_scan', False).value)
+            self.scan_rate = float(p('scan_rate', 10.0).value)
+            self.scan_samples = int(p('scan_samples', 360).value)
+            self.scan_range_max = float(p('scan_range_max', 12.0).value)
+            self.scan_noise = float(p('scan_noise', 0.0).value)   # m std dev
+
+            obstacles = load_world(world)
+            seed = int(p('seed', 0).value)
+            self.sim = SimBase(
+                max_linear=float(p('max_linear', KOBUKI_MAX_LINEAR).value),
+                max_angular=float(p('max_angular', KOBUKI_MAX_ANGULAR).value),
+                max_linear_accel=float(p('max_linear_accel', 0.0).value),
+                max_angular_accel=float(p('max_angular_accel', 0.0).value),
+                cmd_timeout=float(p('cmd_timeout', 0.6).value),
+                noise_linear=float(p('noise_linear', 0.0).value),
+                noise_angular=float(p('noise_angular', 0.0).value),
+                obstacles=obstacles,
+                rng=random.Random(seed) if seed else None,
+            )
+            self.rng = random.Random(seed + 1) if seed else random.Random()
+            self.was_bumped = False
+
+            self.odom_pub = self.create_publisher(Odometry, 'odom', 10)
+            self.truth_pub = self.create_publisher(PoseStamped, '/sim/ground_truth', 10)
+            self.marker_pub = self.create_publisher(Marker, '/sim/robot', 10)
+            self.obstacle_pub = self.create_publisher(MarkerArray, '/sim/obstacles', 10)
+            self.scan_pub = self.create_publisher(LaserScan, 'scan', 10) if self.enable_scan else None
+            self.tf_pub = tf2_ros.TransformBroadcaster(self) if self.publish_tf else None
+            self.create_subscription(Twist, 'commands/velocity', self.on_cmd, 10)
+
+            self.create_timer(1.0 / self.rate_hz, self.tick)
+            self.create_timer(1.0, self.publish_markers)
+            if self.enable_scan:
+                self.create_timer(1.0 / self.scan_rate, self.publish_scan)
+
+            self.get_logger().info(
+                f'fake_kobuki ready: {self.odom_frame} -> {self.base_frame} at {self.rate_hz:.0f} Hz, '
+                f'{len(obstacles)} obstacle(s), scan={"on" if self.enable_scan else "off"}. '
+                'Listening on /commands/velocity.')
+
+        def on_cmd(self, msg):
+            self.sim.set_cmd(msg.linear.x, msg.angular.z)
+
+        def tick(self):
+            self.sim.step(1.0 / self.rate_hz)
+            if self.sim.bumped and not self.was_bumped:
+                self.get_logger().warn('Bumped into an obstacle, stopping.')
+            self.was_bumped = self.sim.bumped
+
+            now = self.get_clock().now().to_msg()
+            x, y, yaw = self.sim.odom_pose
+            qx, qy, qz, qw = quat_from_yaw(yaw)
+
+            odom = Odometry()
+            odom.header.stamp = now
+            odom.header.frame_id = self.odom_frame
+            odom.child_frame_id = self.base_frame
+            odom.pose.pose.position.x = x
+            odom.pose.pose.position.y = y
+            odom.pose.pose.orientation.x = qx
+            odom.pose.pose.orientation.y = qy
+            odom.pose.pose.orientation.z = qz
+            odom.pose.pose.orientation.w = qw
+            odom.twist.twist.linear.x = self.sim.odom_v
+            odom.twist.twist.angular.z = self.sim.odom_w
+            # Same diagonal covariances the real kobuki_node uses.
+            odom.pose.covariance[0] = 0.1
+            odom.pose.covariance[7] = 0.1
+            odom.pose.covariance[35] = 0.2
+            odom.pose.covariance[14] = odom.pose.covariance[21] = odom.pose.covariance[28] = 1e10
+            self.odom_pub.publish(odom)
+
+            if self.tf_pub:
+                t = TransformStamped()
+                t.header.stamp = now
+                t.header.frame_id = self.odom_frame
+                t.child_frame_id = self.base_frame
+                t.transform.translation.x = x
+                t.transform.translation.y = y
+                t.transform.rotation.x = qx
+                t.transform.rotation.y = qy
+                t.transform.rotation.z = qz
+                t.transform.rotation.w = qw
+                self.tf_pub.sendTransform(t)
+
+            # Ground truth: where the robot really is (identical to /odom when noise is off).
+            tx, ty, tyaw = self.sim.true_pose
+            gt = PoseStamped()
+            gt.header.stamp = now
+            gt.header.frame_id = self.odom_frame
+            gt.pose.position.x, gt.pose.position.y = tx, ty
+            _, _, gt.pose.orientation.z, gt.pose.orientation.w = quat_from_yaw(tyaw)
+            self.truth_pub.publish(gt)
+
+        def publish_markers(self):
+            m = Marker()
+            m.header.frame_id = self.base_frame
+            m.ns, m.id, m.type, m.action = 'robot', 0, Marker.CYLINDER, Marker.ADD
+            m.frame_locked = True
+            m.pose.position.z = 0.05
+            m.pose.orientation.w = 1.0
+            m.scale.x = m.scale.y = 2 * KOBUKI_RADIUS
+            m.scale.z = 0.1
+            m.color.r, m.color.g, m.color.b, m.color.a = 0.2, 0.2, 0.2, 0.8
+            self.marker_pub.publish(m)
+
+            arr = MarkerArray()
+            for i, o in enumerate(self.sim.obstacles):
+                om = Marker()
+                om.header.frame_id = self.odom_frame
+                om.ns, om.id, om.action = 'obstacles', i, Marker.ADD
+                om.pose.position.x, om.pose.position.y, om.pose.position.z = o['x'], o['y'], 0.15
+                om.pose.orientation.w = 1.0
+                if o['type'] == 'circle':
+                    om.type = Marker.CYLINDER
+                    om.scale.x = om.scale.y = 2 * o['r']
+                else:
+                    om.type = Marker.CUBE
+                    om.scale.x, om.scale.y = o['w'], o['h']
+                om.scale.z = 0.3
+                om.color.r, om.color.g, om.color.b, om.color.a = 0.9, 0.3, 0.2, 0.9
+                arr.markers.append(om)
+            if arr.markers:
+                self.obstacle_pub.publish(arr)
+
+        def publish_scan(self):
+            # The scan is taken from the true pose (the world doesn't drift) but is
+            # published in base_footprint, so it lines up with /odom only as well as
+            # odometry does - like a real lidar.
+            x, y, yaw = self.sim.true_pose
+            n = self.scan_samples
+            scan = LaserScan()
+            scan.header.stamp = self.get_clock().now().to_msg()
+            scan.header.frame_id = self.base_frame
+            scan.angle_min = -math.pi
+            scan.angle_increment = 2 * math.pi / n
+            scan.angle_max = scan.angle_min + scan.angle_increment * (n - 1)
+            scan.scan_time = 1.0 / self.scan_rate
+            scan.range_min = 0.05
+            scan.range_max = self.scan_range_max
+            ranges = []
+            for i in range(n):
+                a = scan.angle_min + i * scan.angle_increment
+                d = ray_distance(x, y, yaw + a, self.sim.obstacles, self.scan_range_max)
+                if math.isfinite(d) and self.scan_noise > 0:
+                    d = max(scan.range_min, d + self.rng.gauss(0.0, self.scan_noise))
+                ranges.append(float(d))
+            scan.ranges = ranges
+            self.scan_pub.publish(scan)
+
+    rclpy.init(args=args)
+    node = FakeKobuki()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main(sys.argv)

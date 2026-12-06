@@ -1,0 +1,22 @@
+# The lab, roughly: a 6 m x 5 m room (Dhruv's estimate, 2026-12-05 - measure and
+# update these numbers when you're in the lab).
+#
+# Coordinates are metres in the odom frame. The robot starts at (0, 0) facing +x:
+# 0.5 m in from the west wall, halfway between the north and south walls, facing
+# along the 6 m length. This roughly matches the old Marvelmind bounds in
+# scripts/goto_goal.py (x 0..5.5, y -2..2.1).
+#
+#   x: -0.5 (west wall) .. 5.5 (east wall)
+#   y: -2.5 (south wall) .. 2.5 (north wall)
+#
+# Add furniture as boxes (centre x, y and size w along x, h along y) or circles:
+#   - {type: box, x: 3.0, y: 2.1, w: 1.8, h: 0.75}   # e.g. a bench against the north wall
+#   - {type: circle, x: 2.0, y: -1.0, r: 0.2}        # e.g. a pillar
+#
+# Run with:  ./run.sh --world worlds/lab.yaml
+obstacles:
+  # walls (5 cm thick, centred on the room edges)
+  - {type: box, x: 2.5,  y: 2.5,  w: 6.0, h: 0.05}   # north
+  - {type: box, x: 2.5,  y: -2.5, w: 6.0, h: 0.05}   # south
+  - {type: box, x: -0.5, y: 0.0,  w: 0.05, h: 5.0}   # west
+  - {type: box, x: 5.5,  y: 0.0,  w: 0.05, h: 5.0}   # east

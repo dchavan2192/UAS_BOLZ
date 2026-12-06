@@ -58,6 +58,7 @@ around it. Remove the added ones with
 | `./run.sh` | sim + bridge + click_to_go |
 | `./run.sh --no-planner` | sim + bridge only, so you can run your own node |
 | `./run.sh --world worlds/example.yaml --scan` | add obstacles and a fake lidar on `/scan` |
+| `./run.sh --world worlds/lab.yaml` | the lab: a 6 x 5 m room (rough estimate, edit `worlds/lab.yaml` with real measurements and furniture) |
 | `./run.sh --args "-p noise_linear:=0.03 -p noise_angular:=0.05"` | any fake_kobuki parameter |
 | `./run.sh --shell` | second terminal into the running sim (`ros2 topic echo /odom`, run your node, …) |
 | `./run.sh --test` | unit tests + end-to-end tests: drive to a goal, around an obstacle, and replan around one dropped mid-drive |

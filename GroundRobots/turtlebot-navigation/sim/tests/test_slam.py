@@ -15,11 +15,18 @@ import time
 
 import pytest
 
-rclpy = pytest.importorskip('rclpy')
-if subprocess.run(['ros2', 'pkg', 'prefix', 'slam_toolbox'], capture_output=True).returncode != 0:
-    pytest.skip('slam_toolbox not installed', allow_module_level=True)
+try:
+    import rclpy
+    HAVE_SLAM = subprocess.run(['ros2', 'pkg', 'prefix', 'slam_toolbox'],
+                               capture_output=True).returncode == 0
+except ImportError:
+    rclpy, HAVE_SLAM = None, False
+# A mark, not a module-level pytest.skip(): with ROS's launch_testing pytest plugin
+# loaded, a module-level skip here stopped every other test file from being collected.
+pytestmark = pytest.mark.skipif(not HAVE_SLAM, reason='needs ROS 2 and slam_toolbox')
 
-from test_end_to_end import _spawn, _stop  # noqa: E402
+if HAVE_SLAM:
+    from test_end_to_end import _spawn, _stop  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAV = os.path.abspath(os.path.join(HERE, '..', '..'))
